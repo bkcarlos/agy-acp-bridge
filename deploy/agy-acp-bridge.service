@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenAI-compatible bridge for Google Antigravity CLI (agy acp)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/agy-acp-bridge
+EnvironmentFile=/opt/agy-acp-bridge/.env
+ExecStart=/usr/bin/python3 -m agy_acp_bridge
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
