@@ -1,0 +1,39 @@
+# Vouch Forward Auth 配置（Caddy 2 子域名模式）
+# 将以下片段合并到服务器主 Caddyfile 后执行 `caddy reload`
+
+# 公共保护片段：使用 route 保证严格按顺序执行（先剥离伪造头，再 Forward Auth 注入可信头）
+(vouch_protect) {
+	route {
+		request_header -X-User-Id
+		request_header -X-User-Name
+		request_header -X-User-Display-Name
+		request_header -X-User-Email
+		request_header -X-User-Role
+		request_header -X-Vouch-App
+
+		forward_auth 127.0.0.1:8095 {
+			uri /api/auth/verify?on_401=redirect&on_403=redirect
+			copy_headers X-User-Id X-User-Name X-User-Display-Name X-User-Email X-User-Role X-Vouch-App
+		}
+	}
+}
+
+# Vouch 认证中心（若主 Caddyfile 已配置，请确认包含 @verify -> 404 拦截）
+auth.wecan.wang {
+	@verify path /api/auth/verify
+	respond @verify 404
+
+	reverse_proxy 127.0.0.1:8095
+}
+
+# AGY ACP Bridge 管理后台（/health 通过 Vouch 公开子路径规则放行，其余路径受 restricted 保护）
+agy.wecan.wang {
+	import vouch_protect
+	reverse_proxy 127.0.0.1:18082 {
+		flush_interval -1
+		transport http {
+			read_timeout 320s
+			write_timeout 320s
+		}
+	}
+}

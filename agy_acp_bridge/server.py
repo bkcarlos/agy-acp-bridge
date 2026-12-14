@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import secrets
 import time
+from collections import deque
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -24,16 +24,28 @@ from .openai_translate import (
     format_usage,
     parse_openai_request,
 )
+from .storage import (
+    ApiKeyRecord,
+    BridgeStore,
+    MemoryStore,
+    PostgresStore,
+    RequestLogEntry,
+)
 
 logger = logging.getLogger(__name__)
 
 _REASON_PHRASES = {
     200: "OK",
+    201: "Created",
+    204: "No Content",
     400: "Bad Request",
     401: "Unauthorized",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
+    409: "Conflict",
     413: "Payload Too Large",
+    429: "Too Many Requests",
     500: "Internal Server Error",
     502: "Bad Gateway",
     503: "Service Unavailable",
@@ -105,24 +117,43 @@ async def _read_http_request(
     return method, target, headers, body
 
 
-def _json_response_bytes(
-    status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None
+def _raw_response_bytes(
+    status: int,
+    body: bytes,
+    content_type: str,
+    extra_headers: list[tuple[str, str]] | dict[str, str] | None = None,
 ) -> bytes:
     reason = _REASON_PHRASES.get(status, "Error")
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     lines = [
         f"HTTP/1.1 {status} {reason}",
-        "Content-Type: application/json; charset=utf-8",
+        f"Content-Type: {content_type}",
         f"Content-Length: {len(body)}",
         "Connection: close",
     ]
     if extra_headers:
-        for k, v in extra_headers.items():
+        items = extra_headers.items() if isinstance(extra_headers, dict) else extra_headers
+        for k, v in items:
             lines.append(f"{k}: {v}")
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
 
 
-def _openai_error(status: int, message: str, error_type: str = "api_error") -> bytes:
+def _json_response_bytes(
+    status: int,
+    payload: Any,
+    extra_headers: list[tuple[str, str]] | dict[str, str] | None = None,
+) -> bytes:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return _raw_response_bytes(
+        status, body, "application/json; charset=utf-8", extra_headers=extra_headers
+    )
+
+
+def _openai_error(
+    status: int,
+    message: str,
+    error_type: str = "api_error",
+    extra_headers: dict[str, str] | None = None,
+) -> bytes:
     return _json_response_bytes(
         status,
         {
@@ -133,6 +164,7 @@ def _openai_error(status: int, message: str, error_type: str = "api_error") -> b
                 "code": None,
             }
         },
+        extra_headers=extra_headers,
     )
 
 
@@ -140,18 +172,43 @@ def _encode_chunk(data: bytes) -> bytes:
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
 
 
+def _extract_bearer(header: str | None) -> str | None:
+    if not header:
+        return None
+    parts = header.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
 class AgyBridgeServer:
-    def __init__(self, config: BridgeConfig) -> None:
+    def __init__(
+        self, config: BridgeConfig, store: BridgeStore | None = None
+    ) -> None:
         self.config = config
-        self._expected_auth = f"Bearer {config.api_key}".encode("utf-8")
+        if store is not None:
+            self.store: BridgeStore = store
+        elif config.database_url:
+            self.store = PostgresStore(config.database_url)
+        else:
+            self.store = MemoryStore()
+            if not config.resolved_api_keys():
+                raise ValueError("At least one API key must be configured")
+
         self._server: asyncio.AbstractServer | None = None
         self._semaphore = asyncio.Semaphore(config.max_concurrent)
         self._model_lock = asyncio.Lock()
         self._cached_models: ModelProbeResult | None = None
         self._cached_models_at: float = 0.0
         self.port: int = config.port
+        self.started_at: float = time.time()
+        self.active_turns: int = 0
+        self._active_by_key: dict[int, int] = {}
+        self._rpm_windows: dict[int, deque[float]] = {}
 
     async def start(self) -> None:
+        await self.store.init(seed_keys=self.config.resolved_api_keys())
         self._server = await asyncio.start_server(
             self._handle_client,
             host=self.config.host,
@@ -160,12 +217,16 @@ class AgyBridgeServer:
         sockets = self._server.sockets
         if sockets:
             self.port = sockets[0].getsockname()[1]
+        keys = await self.store.list_keys()
+        key_names = ",".join(k.name for k in keys if k.enabled) or "(none)"
         logger.info(
-            "agy-acp-bridge listening on http://%s:%d (agy=%s, gemini_dir=%s)",
+            "agy-acp-bridge listening on http://%s:%d (store=%s, agy=%s, gemini_dir=%s, active_keys=%s)",
             self.config.host,
             self.port,
+            self.store.backend_name,
             self.config.agy_bin,
             self.config.agy_gemini_dir,
+            key_names,
         )
 
     async def serve_forever(self) -> None:
@@ -183,12 +244,42 @@ class AgyBridgeServer:
             except asyncio.TimeoutError:
                 pass
             self._server = None
+        await self.store.close()
 
-    def _authorized(self, header: str | None) -> bool:
-        given = (header or "").encode("utf-8")
-        return hmac.compare_digest(given, self._expected_auth)
+    def active_for_key(self, key_id: int) -> int:
+        return self._active_by_key.get(key_id, 0)
 
-    async def _get_models(self, force_refresh: bool = False) -> ModelProbeResult:
+    def get_runtime_status(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "store_backend": self.store.backend_name,
+            "bridge_listen": f"{self.config.host}:{self.port}",
+            "uptime_seconds": max(0, int(time.time() - self.started_at)),
+            "active_turns": self.active_turns,
+            "max_concurrent": self.config.max_concurrent,
+            "turn_timeout": self.config.turn_timeout,
+            "model_cache_ttl": self.config.model_cache_ttl,
+            "cached_models_count": len(self._cached_models.models)
+            if self._cached_models
+            else 0,
+            "active_by_key": dict(self._active_by_key),
+        }
+
+    def _check_rate_limit(self, key: ApiKeyRecord) -> int | None:
+        if not key.rate_limit_rpm or key.rate_limit_rpm <= 0:
+            return None
+        now = time.monotonic()
+        window = self._rpm_windows.setdefault(key.id, deque())
+        cutoff = now - 60.0
+        while window and window[0] <= cutoff:
+            window.popleft()
+        if len(window) >= key.rate_limit_rpm:
+            retry_after = max(1, int(60.0 - (now - window[0])) + 1)
+            return retry_after
+        window.append(now)
+        return None
+
+    async def get_models(self, force_refresh: bool = False) -> ModelProbeResult:
         now = time.monotonic()
         if (
             not force_refresh
@@ -246,7 +337,11 @@ class AgyBridgeServer:
                 await writer.drain()
                 return
 
-            if not self._authorized(headers.get("authorization")):
+            token = _extract_bearer(headers.get("authorization"))
+            key_record = (
+                await self.store.authenticate_key(token) if token is not None else None
+            )
+            if key_record is None:
                 writer.write(
                     _openai_error(
                         401,
@@ -262,7 +357,10 @@ class AgyBridgeServer:
                     writer.write(_openai_error(405, "Method not allowed"))
                     await writer.drain()
                     return
-                await self._handle_models(writer, force_refresh="refresh" in query)
+                logger.info("GET /v1/models caller=%s", key_record.name)
+                await self._handle_models(
+                    writer, key_record=key_record, force_refresh="refresh" in query
+                )
                 return
 
             if path == "/v1/chat/completions":
@@ -270,7 +368,9 @@ class AgyBridgeServer:
                     writer.write(_openai_error(405, "Method not allowed"))
                     await writer.drain()
                     return
-                await self._handle_chat_completions(reader, writer, body)
+                await self._handle_chat_completions(
+                    reader, writer, body, key_record=key_record
+                )
                 return
 
             writer.write(_openai_error(404, f"Unknown endpoint: {path}", "not_found"))
@@ -292,25 +392,58 @@ class AgyBridgeServer:
                 pass
 
     async def _handle_models(
-        self, writer: asyncio.StreamWriter, *, force_refresh: bool
+        self,
+        writer: asyncio.StreamWriter,
+        *,
+        key_record: ApiKeyRecord,
+        force_refresh: bool,
     ) -> None:
+        t0 = time.monotonic()
         try:
-            probed = await self._get_models(force_refresh=force_refresh)
-            writer.write(
-                _json_response_bytes(200, format_models_response(probed.models))
-            )
+            probed = await self.get_models(force_refresh=force_refresh)
+            models = probed.models
+            if key_record.allowed_models:
+                allowed = set(key_record.allowed_models)
+                models = [m for m in models if m.get("id") in allowed]
+            writer.write(_json_response_bytes(200, format_models_response(models)))
             await writer.drain()
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_record.id,
+                    key_name=key_record.name,
+                    endpoint="/v1/models",
+                    model="",
+                    stream=False,
+                    status_code=200,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+            )
         except AcpError as exc:
             logger.warning("Model probe failed: %s", exc)
             writer.write(_openai_error(exc.status_code, str(exc)))
             await writer.drain()
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_record.id,
+                    key_name=key_record.name,
+                    endpoint="/v1/models",
+                    model="",
+                    stream=False,
+                    status_code=exc.status_code,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error_message=str(exc),
+                )
+            )
 
     async def _handle_chat_completions(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         body: bytes,
+        *,
+        key_record: ApiKeyRecord,
     ) -> None:
+        t0 = time.monotonic()
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -329,6 +462,110 @@ class AgyBridgeServer:
             await writer.drain()
             return
 
+        if key_record.allowed_models and parsed.model not in key_record.allowed_models:
+            msg = (
+                f"API key '{key_record.name}' is not allowed to access model "
+                f"'{parsed.model}'."
+            )
+            writer.write(_openai_error(403, msg, "permission_error"))
+            await writer.drain()
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_record.id,
+                    key_name=key_record.name,
+                    endpoint="/v1/chat/completions",
+                    model=parsed.model,
+                    stream=parsed.stream,
+                    status_code=403,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error_message=msg,
+                )
+            )
+            return
+
+        retry_after = self._check_rate_limit(key_record)
+        if retry_after is not None:
+            msg = (
+                f"Rate limit exceeded for API key '{key_record.name}' "
+                f"({key_record.rate_limit_rpm} RPM)."
+            )
+            writer.write(
+                _openai_error(
+                    429,
+                    msg,
+                    "rate_limit_error",
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+            )
+            await writer.drain()
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_record.id,
+                    key_name=key_record.name,
+                    endpoint="/v1/chat/completions",
+                    model=parsed.model,
+                    stream=parsed.stream,
+                    status_code=429,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error_message=msg,
+                )
+            )
+            return
+
+        if (
+            key_record.max_concurrent is not None
+            and key_record.max_concurrent > 0
+            and self._active_by_key.get(key_record.id, 0) >= key_record.max_concurrent
+        ):
+            msg = (
+                f"Concurrent request limit reached for API key '{key_record.name}' "
+                f"(max {key_record.max_concurrent})."
+            )
+            writer.write(_openai_error(429, msg, "rate_limit_error"))
+            await writer.drain()
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_record.id,
+                    key_name=key_record.name,
+                    endpoint="/v1/chat/completions",
+                    model=parsed.model,
+                    stream=parsed.stream,
+                    status_code=429,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error_message=msg,
+                )
+            )
+            return
+
+        logger.info(
+            "POST /v1/chat/completions caller=%s model=%s stream=%s",
+            key_record.name,
+            parsed.model,
+            parsed.stream,
+        )
+
+        await self.execute_chat_completion(
+            reader=reader,
+            writer=writer,
+            parsed=parsed,
+            key_id=key_record.id,
+            key_name=key_record.name,
+            endpoint="/v1/chat/completions",
+            started_at=t0,
+        )
+
+    async def execute_chat_completion(
+        self,
+        *,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        parsed: Any,
+        key_id: int | None,
+        key_name: str,
+        endpoint: str,
+        started_at: float | None = None,
+    ) -> None:
+        t0 = started_at if started_at is not None else time.monotonic()
         completion_id = f"chatcmpl-{secrets.token_hex(12)}"
         created = int(time.time())
         cancel_event = asyncio.Event()
@@ -410,20 +647,26 @@ class AgyBridgeServer:
                 )
             )
 
+        if key_id is not None:
+            self._active_by_key[key_id] = self._active_by_key.get(key_id, 0) + 1
         try:
             async with self._semaphore:
-                result = await run_acp_completion(
-                    self.config,
-                    model_id=parsed.model,
-                    system_prompt=parsed.system_prompt,
-                    prompt_blocks=parsed.prompt_blocks,
-                    tools=parsed.tools,
-                    reasoning_effort=parsed.reasoning_effort,
-                    on_ready=on_ready,
-                    on_text_delta=on_text_delta if parsed.stream else None,
-                    on_thought_delta=on_thought_delta if parsed.stream else None,
-                    cancel_event=cancel_event,
-                )
+                self.active_turns += 1
+                try:
+                    result = await run_acp_completion(
+                        self.config,
+                        model_id=parsed.model,
+                        system_prompt=parsed.system_prompt,
+                        prompt_blocks=parsed.prompt_blocks,
+                        tools=parsed.tools,
+                        reasoning_effort=parsed.reasoning_effort,
+                        on_ready=on_ready,
+                        on_text_delta=on_text_delta if parsed.stream else None,
+                        on_thought_delta=on_thought_delta if parsed.stream else None,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    self.active_turns -= 1
 
             usage = format_usage(result.usage)
 
@@ -494,6 +737,31 @@ class AgyBridgeServer:
                 )
                 writer.write(_json_response_bytes(200, resp))
                 await writer.drain()
+
+            prompt_t = int(usage.get("prompt_tokens", 0)) if usage else 0
+            comp_t = int(usage.get("completion_tokens", 0)) if usage else 0
+            cached_t = (
+                int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+                if usage
+                else 0
+            )
+            total_t = int(usage.get("total_tokens", prompt_t + comp_t)) if usage else 0
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_id,
+                    key_name=key_name,
+                    endpoint=endpoint,
+                    model=result.model,
+                    stream=parsed.stream,
+                    status_code=200,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    prompt_tokens=prompt_t,
+                    completion_tokens=comp_t,
+                    cached_tokens=cached_t,
+                    total_tokens=total_t,
+                    finish_reason=result.finish_reason,
+                )
+            )
         except AcpError as exc:
             logger.warning("Completion failed (%d): %s", exc.status_code, exc)
             if headers_sent:
@@ -514,7 +782,25 @@ class AgyBridgeServer:
             else:
                 writer.write(_openai_error(exc.status_code, str(exc)))
                 await writer.drain()
+            await self.store.record_request(
+                RequestLogEntry(
+                    key_id=key_id,
+                    key_name=key_name,
+                    endpoint=endpoint,
+                    model=resolved_model,
+                    stream=parsed.stream,
+                    status_code=exc.status_code,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error_message=str(exc),
+                )
+            )
         finally:
+            if key_id is not None:
+                rem = self._active_by_key.get(key_id, 1) - 1
+                if rem <= 0:
+                    self._active_by_key.pop(key_id, None)
+                else:
+                    self._active_by_key[key_id] = rem
             if not disconnect_task.done():
                 disconnect_task.cancel()
                 try:

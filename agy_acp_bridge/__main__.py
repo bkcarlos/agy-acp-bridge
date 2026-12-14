@@ -5,6 +5,7 @@ import logging
 import signal
 import sys
 
+from .admin import AdminServer
 from .config import BridgeConfig
 from .server import AgyBridgeServer
 
@@ -18,6 +19,11 @@ async def _run() -> None:
     server = AgyBridgeServer(config)
     await server.start()
 
+    admin_server: AdminServer | None = None
+    if config.admin_port > 0:
+        admin_server = AdminServer(server)
+        await admin_server.start()
+
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -29,6 +35,8 @@ async def _run() -> None:
     try:
         await stop_event.wait()
     finally:
+        if admin_server is not None:
+            await admin_server.close()
         await server.close()
 
 

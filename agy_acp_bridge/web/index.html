@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY Bridge 管理后台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Main App Shell -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-logo">AGY</div>
+        <div>
+          <div class="brand-title">AGY Bridge</div>
+          <div id="sidebar-subtitle" class="muted xs">内网 OpenAI 网关</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="overview">总览 &amp; 模型</button>
+        <button class="nav-item" data-tab="keys">API Key 管理</button>
+        <button class="nav-item" data-tab="logs">调用日志</button>
+        <button class="nav-item" data-tab="playground">在线测试台</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-card" id="vouch-user-card">
+          <div class="user-name" id="user-display-name">-</div>
+          <div class="muted xs" id="user-meta">Vouch 已认证</div>
+        </div>
+        <div class="status-pill" id="sidebar-status">
+          <span class="dot dot-ok"></span>
+          <span>运行正常</span>
+        </div>
+        <button id="vouch-portal-btn" type="button" class="btn btn-ghost btn-sm">账号与退出 (Vouch)</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- Overview Tab -->
+      <section id="tab-overview" class="tab-panel active">
+        <header class="page-header">
+          <div>
+            <h2>服务总览</h2>
+            <p class="muted" id="overview-listen-info">监听中...</p>
+          </div>
+          <div class="header-actions">
+            <select id="overview-hours" class="select">
+              <option value="24" selected>最近 24 小时</option>
+              <option value="168">最近 7 天</option>
+              <option value="720">最近 30 天</option>
+            </select>
+            <button id="overview-refresh" class="btn btn-secondary">刷新</button>
+          </div>
+        </header>
+
+        <div class="kpi-grid" id="kpi-grid"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>请求量趋势</h3>
+            <span class="muted xs" id="chart-caption">按小时聚合</span>
+          </div>
+          <div id="timeline-chart" class="chart-box"></div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>按 API Key 统计</h3>
+            </div>
+            <div id="by-key-list" class="breakdown-list"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>按模型统计</h3>
+            </div>
+            <div id="by-model-list" class="breakdown-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>可用模型列表</h3>
+              <p class="muted xs">来自 `agy acp` 实时探测，点击模型可直接进入测试台</p>
+            </div>
+            <button id="models-refresh-btn" class="btn btn-secondary btn-sm">强制刷新模型</button>
+          </div>
+          <div id="models-grid" class="models-grid"></div>
+        </div>
+      </section>
+
+      <!-- Keys Tab -->
+      <section id="tab-keys" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>API Key 管理</h2>
+            <p class="muted">
+              本机 / Docker 内网接口地址：
+              <code id="internal-base-url">http://172.18.0.1:18080/v1</code>
+              <button id="copy-base-url" class="link-btn">复制</button>
+            </p>
+          </div>
+          <div class="header-actions">
+            <button id="keys-refresh" class="btn btn-secondary">刷新</button>
+            <button id="create-key-btn" class="btn btn-primary">+ 新建 Key</button>
+          </div>
+        </header>
+
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>服务 / 名称</th>
+                  <th>状态</th>
+                  <th>Key 前缀</th>
+                  <th>允许模型</th>
+                  <th>配额 (RPM / 并发)</th>
+                  <th>累计用量</th>
+                  <th>最近使用</th>
+                  <th class="right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="keys-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Logs Tab -->
+      <section id="tab-logs" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>调用日志</h2>
+            <p class="muted" id="logs-total-label">共 0 条记录</p>
+          </div>
+          <div class="header-actions wrap">
+            <select id="log-filter-key" class="select">
+              <option value="">全部调用方</option>
+            </select>
+            <select id="log-filter-model" class="select">
+              <option value="">全部模型</option>
+            </select>
+            <select id="log-filter-status" class="select">
+              <option value="">全部状态</option>
+              <option value="ok">仅成功 (2xx)</option>
+              <option value="error">仅异常 (4xx/5xx)</option>
+            </select>
+            <button id="logs-refresh" class="btn btn-secondary">查询</button>
+          </div>
+        </header>
+
+        <div class="card table-card">
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>调用方</th>
+                  <th>接口</th>
+                  <th>模型</th>
+                  <th>状态</th>
+                  <th>耗时</th>
+                  <th>Tokens (输入/输出/缓存)</th>
+                  <th>备注 / 错误</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+          <div class="pagination">
+            <button id="logs-prev" class="btn btn-secondary btn-sm">上一页</button>
+            <span id="logs-page-info" class="muted xs">第 1 页</span>
+            <button id="logs-next" class="btn btn-secondary btn-sm">下一页</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Playground Tab -->
+      <section id="tab-playground" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>在线 Chat 测试台</h2>
+            <p class="muted">直接调用当前 Bridge，记录为 <code>admin-playground</code></p>
+          </div>
+          <div class="header-actions wrap">
+            <select id="pg-model" class="select"></select>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="pg-stream" checked />
+              <span>流式输出 (SSE)</span>
+            </label>
+            <button id="pg-clear" class="btn btn-secondary btn-sm">清空对话</button>
+          </div>
+        </header>
+
+        <div class="card playground-card">
+          <details class="system-box">
+            <summary>System Prompt（可选）</summary>
+            <textarea id="pg-system" rows="2" placeholder="例如：请用简洁的中文回答。"></textarea>
+          </details>
+
+          <div id="pg-messages" class="pg-messages">
+            <div class="pg-empty">选择模型并在下方输入消息即可开始测试。</div>
+          </div>
+
+          <form id="pg-form" class="pg-composer">
+            <textarea id="pg-input" rows="3" placeholder="输入测试消息（Cmd/Ctrl + Enter 发送）..."></textarea>
+            <div class="pg-composer-actions">
+              <button id="pg-stop" type="button" class="btn btn-danger hidden">停止生成</button>
+              <button id="pg-send" type="submit" class="btn btn-primary">发送</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Create / Edit Key Modal -->
+  <div id="key-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="key-modal-title">新建 API Key</h3>
+        <button class="icon-btn" data-close-modal="key-modal">&times;</button>
+      </div>
+      <form id="key-form" class="stack">
+        <input type="hidden" id="key-edit-id" />
+        <label class="field">
+          <span>服务 / Key 名称 *</span>
+          <input id="key-name" type="text" placeholder="例如：hum、vellum、neverbroke" required />
+        </label>
+        <label class="field">
+          <span>备注</span>
+          <input id="key-note" type="text" placeholder="用途说明（可选）" />
+        </label>
+        <div class="two-col-tight">
+          <label class="field">
+            <span>每分钟请求上限 (RPM)</span>
+            <input id="key-rpm" type="number" min="0" placeholder="留空或 0 表示不限制" />
+          </label>
+          <label class="field">
+            <span>最大并发数</span>
+            <input id="key-concurrent" type="number" min="0" placeholder="留空表示继承全局限制" />
+          </label>
+        </div>
+        <div class="field">
+          <span>允许访问的模型（不勾选表示允许全部模型）</span>
+          <div id="key-models-checklist" class="checklist"></div>
+        </div>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="key-enabled" checked />
+          <span>启用该 Key</span>
+        </label>
+        <div id="key-form-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="key-modal">取消</button>
+          <button type="submit" class="btn btn-primary" id="key-save-btn">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- One-time Secret Modal -->
+  <div id="secret-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="secret-modal-title">API Key 已生成</h3>
+        <button class="icon-btn" data-close-modal="secret-modal">&times;</button>
+      </div>
+      <div class="stack">
+        <div class="alert-warn">此明文密钥仅显示一次，请立即保存。数据库只保存 SHA-256 哈希，关闭后无法再次查看。</div>
+        <div class="field">
+          <span>API Key</span>
+          <div class="copy-row">
+            <input id="secret-value" type="text" readonly />
+            <button id="copy-secret-btn" type="button" class="btn btn-primary btn-sm">复制</button>
+          </div>
+        </div>
+        <div class="field">
+          <span>本机 curl 测试示例</span>
+          <pre id="secret-curl" class="code-block"></pre>
+          <button id="copy-curl-btn" type="button" class="btn btn-secondary btn-sm">复制 curl 命令</button>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-primary" data-close-modal="secret-modal">我已保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

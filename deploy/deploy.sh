@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "Syncing agy-acp-bridge to ${REMOTE}:/opt/agy-acp-bridge ..."
 ssh "${REMOTE}" "mkdir -p /opt/agy-acp-bridge /root/.rakazo-antigravity && chmod 700 /root/.rakazo-antigravity"
-tar -C "${SCRIPT_DIR}" \
+COPYFILE_DISABLE=1 tar -C "${SCRIPT_DIR}" \
   --exclude='.git' \
   --exclude='__pycache__' \
   --exclude='*.pyc' \
